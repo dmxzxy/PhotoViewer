@@ -8,5 +8,6 @@ export async function invokeCommand<T>(command: string, args?: Record<string, un
 }
 
 export function toPhotoSrc(path: string) {
+  if (/^https?:\/\//i.test(path)) return path;
   return isTauri() ? convertFileSrc(path) : "";
 }

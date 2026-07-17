@@ -7,6 +7,9 @@ import type { Photo } from "@/entities/photo/model/types";
 import { PhotoCard } from "@/entities/photo/ui/PhotoCard";
 import { FolderImportButton } from "@/features/folder-import/ui/FolderImportButton";
 import { useLibraryStore } from "@/features/library-state/model/libraryStore";
+import { useAuthSessionStore } from "@/features/server-connection/model/authSessionStore";
+import { useCanEditMedia } from "@/features/server-connection/model/permissions";
+import { useServerConnectionStore } from "@/features/server-connection/model/serverConnectionStore";
 
 const SIDE_PADDING = 24;
 const TOP_PADDING = 22;
@@ -40,6 +43,19 @@ export function PhotoGrid({
   const selectPhoto = useLibraryStore((state) => state.selectPhoto);
   const openPreview = useLibraryStore((state) => state.openPreview);
   const favoriteMutation = useSetFavorite();
+  const canEditMedia = useCanEditMedia();
+  const mode = useServerConnectionStore((state) => state.mode);
+  const remoteUser = useAuthSessionStore((state) => state.user);
+  const emptyTitle = mode === "remote"
+    ? remoteUser ? "团队媒体库为空" : "登录团队媒体库"
+    : "建立你的本地媒体库";
+  const emptyDescription = mode === "remote"
+    ? remoteUser
+      ? remoteUser.role === "admin"
+        ? "导入服务端或 NAS 上的媒体文件夹，团队成员即可共同浏览。"
+        : "请联系管理员在服务端导入媒体文件夹。"
+      : "请在左侧输入服务端账号后登录。"
+    : "选择一个媒体文件夹，PhotoViewer 会在本机为照片和视频建立快速索引。";
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
@@ -79,21 +95,21 @@ export function PhotoGrid({
   return (
     <div className="grid-scroll" ref={scrollRef}>
       {loading ? (
-        <div className="photo-grid photo-grid--loading" aria-label="正在加载照片">
+        <div className="photo-grid photo-grid--loading" aria-label="正在加载媒体">
           {Array.from({ length: 12 }, (_, index) => <div className="photo-skeleton" key={index} />)}
         </div>
       ) : !photos.length ? (
         <div className="empty-state">
           <div className="empty-state__icon">{hasLibrary ? <ImageIcon size={30} /> : <FolderOpen size={30} />}</div>
-          <h2>{hasLibrary ? "没有匹配的照片" : "建立你的本地图库"}</h2>
-          <p>{hasLibrary ? "试试调整搜索词或筛选条件。" : "选择一个照片文件夹，PhotoViewer 会在本机为它建立快速索引。"}</p>
-          {!hasLibrary && <FolderImportButton />}
+          <h2>{hasLibrary ? "没有匹配的媒体" : emptyTitle}</h2>
+          <p>{hasLibrary ? "试试调整搜索词或筛选条件。" : emptyDescription}</p>
+          {!hasLibrary && (mode === "local" || Boolean(remoteUser)) && <FolderImportButton />}
         </div>
       ) : (
         <div
           className="virtual-photo-grid"
           style={{ height: rowVirtualizer.getTotalSize() + TOP_PADDING * 2 + (loadingMore ? 38 : 0) }}
-          aria-label={`照片网格，共 ${totalCount} 张`}
+          aria-label={`媒体网格，共 ${totalCount} 个项目`}
         >
           {virtualRows.map((virtualRow) => {
             const start = virtualRow.index * layout.columnCount;
@@ -115,7 +131,8 @@ export function PhotoGrid({
                     selected={selectedPhotoId === photo.id}
                     onSelect={() => selectPhoto(photo.id)}
                     onOpen={() => openPreview(photo.id)}
-                    onFavorite={() => favoriteMutation.mutate({ id: photo.id, favorite: !photo.favorite })}
+                    onFavorite={() => favoriteMutation.mutate({ photo, favorite: !photo.favorite })}
+                    canFavorite={canEditMedia}
                   />
                 ))}
               </div>
@@ -123,7 +140,7 @@ export function PhotoGrid({
           })}
           {loadingMore && (
             <div className="grid-loading-more" aria-live="polite">
-              <LoaderCircle className="spin" size={16} />正在加载更多照片
+              <LoaderCircle className="spin" size={16} />正在加载更多媒体
             </div>
           )}
         </div>

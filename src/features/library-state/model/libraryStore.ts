@@ -1,13 +1,14 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
-import type { PhotoSort } from "@/entities/photo/model/types";
+import type { MediaTypeFilter, PhotoSort } from "@/entities/photo/model/types";
 
 interface LibraryState {
   search: string;
   favoritesOnly: boolean;
   sortBy: PhotoSort;
   activeRoot: string | null;
+  mediaType: MediaTypeFilter;
   thumbnailSize: number;
   selectedPhotoId: number | null;
   previewPhotoId: number | null;
@@ -16,6 +17,7 @@ interface LibraryState {
   setFavoritesOnly: (value: boolean) => void;
   setSortBy: (value: PhotoSort) => void;
   setActiveRoot: (path: string | null) => void;
+  setMediaType: (value: MediaTypeFilter) => void;
   setThumbnailSize: (size: number) => void;
   selectPhoto: (id: number | null) => void;
   openPreview: (id: number | null) => void;
@@ -29,6 +31,7 @@ export const useLibraryStore = create<LibraryState>()(
       favoritesOnly: false,
       sortBy: "newest",
       activeRoot: null,
+      mediaType: "all",
       thumbnailSize: 220,
       selectedPhotoId: null,
       previewPhotoId: null,
@@ -37,6 +40,7 @@ export const useLibraryStore = create<LibraryState>()(
       setFavoritesOnly: (favoritesOnly) => set({ favoritesOnly, activeRoot: null }),
       setSortBy: (sortBy) => set({ sortBy }),
       setActiveRoot: (activeRoot) => set({ activeRoot, favoritesOnly: false }),
+      setMediaType: (mediaType) => set({ mediaType }),
       setThumbnailSize: (thumbnailSize) => set({ thumbnailSize }),
       selectPhoto: (selectedPhotoId) => set({ selectedPhotoId }),
       openPreview: (previewPhotoId) => set({ previewPhotoId }),
@@ -48,6 +52,7 @@ export const useLibraryStore = create<LibraryState>()(
         sortBy: state.sortBy,
         thumbnailSize: state.thumbnailSize,
         inspectorOpen: state.inspectorOpen,
+        mediaType: state.mediaType,
       }),
     },
   ),

@@ -3,6 +3,7 @@ use std::{
     sync::Arc,
 };
 
+use notify::RecommendedWatcher;
 use rusqlite::{Connection, Result};
 
 #[derive(Clone)]
@@ -10,6 +11,7 @@ pub struct AppState {
     pub database_path: PathBuf,
     pub thumbnail_dir: PathBuf,
     pub thumbnail_limiter: Arc<tokio::sync::Semaphore>,
+    pub media_watcher: Arc<std::sync::Mutex<RecommendedWatcher>>,
 }
 
 pub fn connect(path: &Path) -> Result<Connection> {
@@ -40,7 +42,8 @@ pub fn initialize_database(path: &Path) -> Result<()> {
             height INTEGER,
             modified_at INTEGER NOT NULL,
             favorite INTEGER NOT NULL DEFAULT 0,
-            imported_at INTEGER NOT NULL
+            imported_at INTEGER NOT NULL,
+            media_type TEXT NOT NULL DEFAULT 'image'
         );
 
         CREATE INDEX IF NOT EXISTS idx_photos_name ON photos(name);
@@ -49,5 +52,74 @@ pub fn initialize_database(path: &Path) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_photos_favorite ON photos(favorite);
         "#,
     )?;
+    let has_media_type: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'media_type')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_media_type {
+        connection.execute(
+            "ALTER TABLE photos ADD COLUMN media_type TEXT NOT NULL DEFAULT 'image'",
+            [],
+        )?;
+    }
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_photos_media_type ON photos(media_type)",
+        [],
+    )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    #[test]
+    fn migrates_an_existing_photo_database_to_media() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("photoviewer-migration-{unique}.sqlite3"));
+        {
+            let connection = Connection::open(&path).expect("create legacy database");
+            connection
+                .execute_batch(
+                    r#"
+                    CREATE TABLE photos (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        path TEXT UNIQUE NOT NULL,
+                        name TEXT NOT NULL,
+                        directory TEXT NOT NULL,
+                        extension TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL,
+                        width INTEGER,
+                        height INTEGER,
+                        modified_at INTEGER NOT NULL,
+                        favorite INTEGER NOT NULL DEFAULT 0,
+                        imported_at INTEGER NOT NULL
+                    );
+                    "#,
+                )
+                .expect("create legacy schema");
+        }
+
+        initialize_database(&path).expect("migrate database");
+        let connection = Connection::open(&path).expect("open migrated database");
+        let has_media_type: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'media_type')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query migrated schema");
+        assert!(has_media_type);
+        drop(connection);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
+    }
 }

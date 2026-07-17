@@ -14,13 +14,14 @@ export function LibraryPage() {
   const favoritesOnly = useLibraryStore((state) => state.favoritesOnly);
   const sortBy = useLibraryStore((state) => state.sortBy);
   const activeRoot = useLibraryStore((state) => state.activeRoot);
+  const mediaType = useLibraryStore((state) => state.mediaType);
   const selectedPhotoId = useLibraryStore((state) => state.selectedPhotoId);
   const previewPhotoId = useLibraryStore((state) => state.previewPhotoId);
   const inspectorOpen = useLibraryStore((state) => state.inspectorOpen);
   const deferredSearch = useDeferredValue(search);
   const filter = useMemo(
-    () => ({ search: deferredSearch, favoritesOnly, sortBy, root: activeRoot }),
-    [activeRoot, deferredSearch, favoritesOnly, sortBy],
+    () => ({ search: deferredSearch, favoritesOnly, sortBy, root: activeRoot, mediaType }),
+    [activeRoot, deferredSearch, favoritesOnly, mediaType, sortBy],
   );
   const photosQuery = usePhotos(filter);
   const statsQuery = useLibraryStats();
@@ -37,7 +38,9 @@ export function LibraryPage() {
     void photosQuery.fetchNextPage();
   }, [photosQuery.fetchNextPage]);
   const rootName = roots.find((root) => root.path === activeRoot)?.name;
-  const title = favoritesOnly ? "收藏" : rootName ?? "所有照片";
+  const title = favoritesOnly
+    ? "收藏"
+    : rootName ?? (mediaType === "video" ? "视频" : mediaType === "image" ? "照片" : "所有媒体");
 
   return (
     <main className="app-shell">
@@ -49,7 +52,7 @@ export function LibraryPage() {
           loading={photosQuery.isFetching && !photosQuery.isFetchingNextPage}
         />
         {photosQuery.isError ? (
-          <div className="error-banner" role="alert"><AlertCircle size={18} />无法读取图库：{photosQuery.error.message}</div>
+          <div className="error-banner" role="alert"><AlertCircle size={18} />无法读取媒体库：{photosQuery.error.message}</div>
         ) : (
           <div className="library-body">
             <PhotoGrid

@@ -4,27 +4,21 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::BufWriter,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime},
 };
 
 use rusqlite::{params, params_from_iter, types::Value};
-use tauri::State;
+use tauri::{ipc::Channel, State};
 use walkdir::WalkDir;
 
 use image::{codecs::jpeg::JpegEncoder, ExtendedColorType, ImageReader};
 
 use crate::{
     database::{connect, AppState},
-    models::{LibraryRoot, LibraryStats, Photo, PhotoFilter, PhotoPage, ScanSummary},
+    indexer::{read_media, unix_timestamp, UPSERT_MEDIA_SQL},
+    models::{LibraryRoot, LibraryStats, Photo, PhotoFilter, PhotoPage, ScanProgress, ScanSummary},
+    watcher,
 };
-
-const SUPPORTED_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"];
-
-fn unix_timestamp(time: SystemTime) -> i64 {
-    time.duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-}
 
 fn row_to_photo(row: &rusqlite::Row<'_>) -> rusqlite::Result<Photo> {
     Ok(Photo {
@@ -39,6 +33,7 @@ fn row_to_photo(row: &rusqlite::Row<'_>) -> rusqlite::Result<Photo> {
         modified_at: row.get(8)?,
         favorite: row.get(9)?,
         imported_at: row.get(10)?,
+        media_type: row.get(11)?,
     })
 }
 
@@ -68,6 +63,12 @@ pub async fn list_photos(
             conditions.push_str(" AND path LIKE ?");
             values.push(Value::Text(format!("{}%", root)));
         }
+        if let Some(media_type) = filter.media_type.as_deref() {
+            if matches!(media_type, "image" | "video") {
+                conditions.push_str(" AND media_type = ?");
+                values.push(Value::Text(media_type.to_string()));
+            }
+        }
 
         let count_sql = format!("SELECT COUNT(*) FROM photos{conditions}");
         let total = connection
@@ -75,7 +76,7 @@ pub async fn list_photos(
             .map_err(|error| error.to_string())?;
 
         let mut sql = format!(
-            "SELECT id, path, name, directory, extension, size_bytes, width, height, modified_at, favorite, imported_at FROM photos{conditions}"
+            "SELECT id, path, name, directory, extension, size_bytes, width, height, modified_at, favorite, imported_at, media_type FROM photos{conditions}"
         );
         sql.push_str(match filter.sort_by.as_deref() {
             Some("name") => " ORDER BY name COLLATE NOCASE ASC",
@@ -157,43 +158,14 @@ pub async fn library_stats(state: State<'_, AppState>) -> Result<LibraryStats, S
     .map_err(|error| error.to_string())?
 }
 
-#[derive(Debug)]
-struct ScannedPhoto {
-    path: String,
-    name: String,
-    directory: String,
-    extension: String,
-    size_bytes: i64,
-    width: Option<u32>,
-    height: Option<u32>,
-    modified_at: i64,
-}
-
-fn scan_photo(path: &Path) -> Option<ScannedPhoto> {
-    let extension = path.extension()?.to_string_lossy().to_lowercase();
-    if !SUPPORTED_EXTENSIONS.contains(&extension.as_str()) {
-        return None;
-    }
-    let metadata = path.metadata().ok()?;
-    let size = imagesize::size(path).ok();
-    Some(ScannedPhoto {
-        path: path.to_string_lossy().to_string(),
-        name: path.file_name()?.to_string_lossy().to_string(),
-        directory: path.parent()?.to_string_lossy().to_string(),
-        extension,
-        size_bytes: metadata.len() as i64,
-        width: size.map(|value| value.width as u32),
-        height: size.map(|value| value.height as u32),
-        modified_at: metadata.modified().map(unix_timestamp).unwrap_or_default(),
-    })
-}
-
 #[tauri::command]
 pub async fn scan_directory(
     state: State<'_, AppState>,
     directory: String,
+    on_progress: Channel<ScanProgress>,
 ) -> Result<ScanSummary, String> {
     let database_path = state.database_path.clone();
+    let media_watcher = state.media_watcher.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let root = PathBuf::from(&directory)
             .canonicalize()
@@ -204,17 +176,31 @@ pub async fn scan_directory(
 
         let mut photos = Vec::new();
         let mut skipped_count = 0;
+        let mut last_scan_progress = Instant::now();
+        let _ = on_progress.send(ScanProgress::Scanning { discovered: 0 });
         for entry in WalkDir::new(&root).follow_links(false).into_iter() {
             match entry {
                 Ok(entry) if entry.file_type().is_file() => {
-                    if let Some(photo) = scan_photo(entry.path()) {
-                        photos.push(photo);
+                    if let Some(media) = read_media(entry.path()) {
+                        photos.push(media);
+                        if photos.len() == 1
+                            || photos.len() % 100 == 0
+                            || last_scan_progress.elapsed().as_millis() >= 150
+                        {
+                            let _ = on_progress.send(ScanProgress::Scanning {
+                                discovered: photos.len(),
+                            });
+                            last_scan_progress = Instant::now();
+                        }
                     }
                 }
                 Err(_) => skipped_count += 1,
                 _ => {}
             }
         }
+        let _ = on_progress.send(ScanProgress::Scanning {
+            discovered: photos.len(),
+        });
 
         let seen_paths: HashSet<&str> = photos.iter().map(|photo| photo.path.as_str()).collect();
         let root_text = root.to_string_lossy().to_string();
@@ -247,30 +233,27 @@ pub async fn scan_directory(
             .map_err(|error| error.to_string())?;
 
         let mut removed_count = 0;
-        for path in existing_paths {
-            if !seen_paths.contains(path.as_str()) {
-                removed_count += transaction
-                    .execute("DELETE FROM photos WHERE path = ?", [&path])
-                    .map_err(|error| error.to_string())?;
+        if skipped_count == 0 {
+            for path in existing_paths {
+                if !seen_paths.contains(path.as_str()) {
+                    removed_count += transaction
+                        .execute("DELETE FROM photos WHERE path = ?", [&path])
+                        .map_err(|error| error.to_string())?;
+                }
             }
         }
 
         {
             let mut statement = transaction
-                .prepare(
-                    r#"INSERT INTO photos(path, name, directory, extension, size_bytes, width, height, modified_at, imported_at)
-                       VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                       ON CONFLICT(path) DO UPDATE SET
-                         name = excluded.name,
-                         directory = excluded.directory,
-                         extension = excluded.extension,
-                         size_bytes = excluded.size_bytes,
-                         width = excluded.width,
-                         height = excluded.height,
-                         modified_at = excluded.modified_at"#,
-                )
+                .prepare(UPSERT_MEDIA_SQL)
                 .map_err(|error| error.to_string())?;
-            for photo in &photos {
+            let total = photos.len();
+            let mut last_index_progress = Instant::now();
+            let _ = on_progress.send(ScanProgress::Indexing {
+                processed: 0,
+                total,
+            });
+            for (index, photo) in photos.iter().enumerate() {
                 statement
                     .execute(params![
                         photo.path,
@@ -282,11 +265,21 @@ pub async fn scan_directory(
                         photo.height,
                         photo.modified_at,
                         now,
+                        photo.media_type,
                     ])
                     .map_err(|error| error.to_string())?;
+                let processed = index + 1;
+                if processed == total
+                    || processed % 100 == 0
+                    || last_index_progress.elapsed().as_millis() >= 100
+                {
+                    let _ = on_progress.send(ScanProgress::Indexing { processed, total });
+                    last_index_progress = Instant::now();
+                }
             }
         }
         transaction.commit().map_err(|error| error.to_string())?;
+        watcher::watch_root(&media_watcher, &root);
 
         Ok(ScanSummary {
             indexed_count: photos.len(),

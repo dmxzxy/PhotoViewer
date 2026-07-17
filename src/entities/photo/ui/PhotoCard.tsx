@@ -1,10 +1,46 @@
-import { Heart, ImageOff } from "lucide-react";
-import { memo, useState } from "react";
+import { Film, Heart, ImageOff, Play } from "lucide-react";
+import { memo, useEffect, useState } from "react";
 
 import { usePhotoThumbnail } from "@/entities/photo/api/queries";
+import { getMediaContentSrc, getMediaThumbnailSrc } from "@/entities/photo/lib/mediaSource";
 import type { Photo } from "@/entities/photo/model/types";
-import { toPhotoSrc } from "@/shared/api/tauri";
 import { formatDate } from "@/shared/lib/format";
+
+function VideoThumbnail({ photo, onError }: { photo: Photo; onError: () => void }) {
+  const [ready, setReady] = useState(false);
+
+  useEffect(() => setReady(false), [photo.modifiedAt, photo.path]);
+
+  return (
+    <div className="photo-card__video-frame">
+      <video
+        key={`${photo.id}-${photo.modifiedAt}`}
+        className={`photo-card__video-thumbnail ${ready ? "is-ready" : ""}`}
+        src={getMediaContentSrc(photo)}
+        muted
+        playsInline
+        preload="metadata"
+        aria-hidden="true"
+        onLoadedMetadata={(event) => {
+          const video = event.currentTarget;
+          const position = Number.isFinite(video.duration) && video.duration > 0
+            ? Math.min(1, Math.max(0.05, video.duration * 0.08))
+            : 0.05;
+          video.currentTime = position;
+        }}
+        onLoadedData={() => setReady(true)}
+        onSeeked={() => setReady(true)}
+        onError={onError}
+      />
+      {!ready && (
+        <div className="photo-card__video-placeholder">
+          <Film size={28} />
+          <span>{photo.extension.toUpperCase()}</span>
+        </div>
+      )}
+    </div>
+  );
+}
 
 interface PhotoCardProps {
   photo: Photo;
@@ -12,15 +48,17 @@ interface PhotoCardProps {
   onSelect: () => void;
   onOpen: () => void;
   onFavorite: () => void;
+  canFavorite: boolean;
 }
 
-export const PhotoCard = memo(function PhotoCard({ photo, selected, onSelect, onOpen, onFavorite }: PhotoCardProps) {
+export const PhotoCard = memo(function PhotoCard({ photo, selected, onSelect, onOpen, onFavorite, canFavorite }: PhotoCardProps) {
   const [failed, setFailed] = useState(false);
   const thumbnailQuery = usePhotoThumbnail(photo);
+  const isVideo = photo.mediaType === "video";
   const imageSource = thumbnailQuery.data
-    ? toPhotoSrc(thumbnailQuery.data)
-    : thumbnailQuery.isError
-      ? toPhotoSrc(photo.path)
+    ? getMediaThumbnailSrc(photo, thumbnailQuery.data)
+    : !isVideo && thumbnailQuery.isError
+      ? getMediaContentSrc(photo)
       : "";
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
@@ -36,7 +74,7 @@ export const PhotoCard = memo(function PhotoCard({ photo, selected, onSelect, on
       className={`photo-card ${selected ? "is-selected" : ""}`}
       role="button"
       tabIndex={0}
-      aria-label={`查看 ${photo.name}`}
+      aria-label={`${isVideo ? "播放视频" : "查看照片"} ${photo.name}`}
       onClick={onSelect}
       onDoubleClick={onOpen}
       onKeyDown={handleKeyDown}
@@ -47,6 +85,19 @@ export const PhotoCard = memo(function PhotoCard({ photo, selected, onSelect, on
             <ImageOff size={24} />
             <span>无法预览</span>
           </div>
+        ) : isVideo && photo.thumbnailUrl && !imageSource ? (
+          <div className="photo-card__video-frame">
+            {thumbnailQuery.isError ? (
+              <div className="photo-card__video-placeholder">
+                <Film size={28} />
+                <span>{photo.extension.toUpperCase()}</span>
+              </div>
+            ) : (
+              <div className="photo-card__image-loading" aria-label="正在生成视频缩略图" />
+            )}
+          </div>
+        ) : isVideo && !imageSource ? (
+          <VideoThumbnail photo={photo} onError={() => setFailed(true)} />
         ) : imageSource ? (
           <img
             className="photo-card__image"
@@ -59,18 +110,23 @@ export const PhotoCard = memo(function PhotoCard({ photo, selected, onSelect, on
         ) : (
           <div className="photo-card__image-loading" aria-label="正在生成缩略图" />
         )}
-        <button
-          type="button"
-          className={`photo-card__favorite ${photo.favorite ? "is-active" : ""}`}
-          aria-label={photo.favorite ? "取消收藏" : "收藏照片"}
-          title={photo.favorite ? "取消收藏" : "收藏照片"}
-          onClick={(event) => {
-            event.stopPropagation();
-            onFavorite();
-          }}
-        >
-          <Heart size={16} fill={photo.favorite ? "currentColor" : "none"} />
-        </button>
+        {isVideo && (
+          <div className="photo-card__play" aria-hidden="true"><Play size={19} fill="currentColor" /></div>
+        )}
+        {canFavorite && (
+          <button
+            type="button"
+            className={`photo-card__favorite ${photo.favorite ? "is-active" : ""}`}
+            aria-label={photo.favorite ? "取消收藏" : "收藏媒体"}
+            title={photo.favorite ? "取消收藏" : "收藏媒体"}
+            onClick={(event) => {
+              event.stopPropagation();
+              onFavorite();
+            }}
+          >
+            <Heart size={16} fill={photo.favorite ? "currentColor" : "none"} />
+          </button>
+        )}
       </div>
       <div className="photo-card__meta">
         <strong title={photo.name}>{photo.name}</strong>
@@ -78,4 +134,6 @@ export const PhotoCard = memo(function PhotoCard({ photo, selected, onSelect, on
       </div>
     </article>
   );
-}, (previous, next) => previous.photo === next.photo && previous.selected === next.selected);
+}, (previous, next) => previous.photo === next.photo
+  && previous.selected === next.selected
+  && previous.canFavorite === next.canFavorite);

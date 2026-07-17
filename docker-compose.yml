@@ -1,0 +1,44 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: photoviewer
+      POSTGRES_USER: photoviewer
+      POSTGRES_PASSWORD: ${PHOTOVIEWER_POSTGRES_PASSWORD:-photoviewer}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - photoviewer-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U photoviewer -d photoviewer"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  server:
+    build:
+      context: ./server
+    environment:
+      PHOTOVIEWER_BIND: 0.0.0.0:8787
+      PHOTOVIEWER_DATABASE_URL: postgres://photoviewer:${PHOTOVIEWER_POSTGRES_PASSWORD:-photoviewer}@postgres:5432/photoviewer
+      PHOTOVIEWER_THUMBNAIL_DIR: /app/data/thumbnails
+      PHOTOVIEWER_FFMPEG_PATH: ffmpeg
+      PHOTOVIEWER_ADMIN_USERNAME: ${PHOTOVIEWER_ADMIN_USERNAME:-admin}
+      PHOTOVIEWER_ADMIN_PASSWORD: ${PHOTOVIEWER_ADMIN_PASSWORD:?PHOTOVIEWER_ADMIN_PASSWORD must be set}
+      PHOTOVIEWER_SESSION_TTL_SECONDS: 604800
+      PHOTOVIEWER_RECONCILE_SECONDS: ${PHOTOVIEWER_RECONCILE_SECONDS:-600}
+      PHOTOVIEWER_CORS_ORIGINS: ${PHOTOVIEWER_CORS_ORIGINS:-tauri://localhost,http://tauri.localhost,https://tauri.localhost,http://127.0.0.1:1420,http://localhost:1420}
+      RUST_LOG: photoviewer_server=info,tower_http=info
+    ports:
+      - "8787:8787"
+    volumes:
+      - ./server/data:/app/data
+      - ${PHOTOVIEWER_MEDIA_PATH:-./media}:/media:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  photoviewer-postgres:

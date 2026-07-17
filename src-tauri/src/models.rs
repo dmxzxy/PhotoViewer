@@ -14,6 +14,7 @@ pub struct Photo {
     pub modified_at: i64,
     pub favorite: bool,
     pub imported_at: i64,
+    pub media_type: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -30,6 +31,7 @@ pub struct PhotoFilter {
     pub favorites_only: Option<bool>,
     pub sort_by: Option<String>,
     pub root: Option<String>,
+    pub media_type: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,4 +60,11 @@ pub struct ScanSummary {
     pub removed_count: usize,
     pub skipped_count: usize,
     pub root: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase", tag = "phase")]
+pub enum ScanProgress {
+    Scanning { discovered: usize },
+    Indexing { processed: usize, total: usize },
 }

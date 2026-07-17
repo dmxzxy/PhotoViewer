@@ -12,6 +12,11 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "check": "tsc --noEmit",
+    "check:all": "npm run check && cargo check --manifest-path src-tauri/Cargo.toml && cargo check --manifest-path server/Cargo.toml",
+    "server:dev": "cargo run --manifest-path server/Cargo.toml",
+    "server:check": "cargo check --manifest-path server/Cargo.toml",
+    "infra:up": "docker compose up -d postgres",
+    "infra:down": "docker compose down",
     "preview": "vite preview",
     "tauri": "tauri"
   },

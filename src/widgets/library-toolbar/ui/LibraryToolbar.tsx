@@ -1,6 +1,6 @@
-import { Heart, Info, Search, SlidersHorizontal, X } from "lucide-react";
+import { Film, Heart, Info, Search, SlidersHorizontal, X } from "lucide-react";
 
-import type { PhotoSort } from "@/entities/photo/model/types";
+import type { MediaTypeFilter, PhotoSort } from "@/entities/photo/model/types";
 import { FolderImportButton } from "@/features/folder-import/ui/FolderImportButton";
 import { useLibraryStore } from "@/features/library-state/model/libraryStore";
 import { IconButton } from "@/shared/ui/IconButton";
@@ -22,23 +22,25 @@ export function LibraryToolbar({ resultCount, loading, title }: LibraryToolbarPr
   const setThumbnailSize = useLibraryStore((state) => state.setThumbnailSize);
   const inspectorOpen = useLibraryStore((state) => state.inspectorOpen);
   const setInspectorOpen = useLibraryStore((state) => state.setInspectorOpen);
+  const mediaType = useLibraryStore((state) => state.mediaType);
+  const setMediaType = useLibraryStore((state) => state.setMediaType);
 
   return (
     <header className="library-toolbar">
       <div className="toolbar-heading">
         <h1>{title}</h1>
-        <span>{loading ? "正在更新…" : `${resultCount} 张照片`}</span>
+        <span>{loading ? "正在更新…" : `${resultCount} 个项目`}</span>
       </div>
 
       <div className="toolbar-actions">
         <div className="search-field">
           <Search size={17} aria-hidden="true" />
-          <label className="sr-only" htmlFor="photo-search">搜索照片</label>
+          <label className="sr-only" htmlFor="photo-search">搜索媒体</label>
           <input
             id="photo-search"
             type="search"
             value={search}
-            placeholder="搜索文件名或路径"
+            placeholder="搜索照片、视频或路径"
             onChange={(event) => setSearch(event.target.value)}
           />
           {search && (
@@ -48,8 +50,18 @@ export function LibraryToolbar({ resultCount, loading, title }: LibraryToolbarPr
           )}
         </div>
 
+        <label className="select-control" title="媒体类型">
+          <Film size={16} />
+          <span className="sr-only">媒体类型</span>
+          <select value={mediaType} onChange={(event) => setMediaType(event.target.value as MediaTypeFilter)}>
+            <option value="all">全部</option>
+            <option value="image">照片</option>
+            <option value="video">视频</option>
+          </select>
+        </label>
+
         <IconButton
-          label={favoritesOnly ? "显示所有照片" : "只看收藏"}
+          label={favoritesOnly ? "显示所有媒体" : "只看收藏"}
           active={favoritesOnly}
           onClick={() => setFavoritesOnly(!favoritesOnly)}
         >

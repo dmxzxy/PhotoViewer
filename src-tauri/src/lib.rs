@@ -1,9 +1,11 @@
 mod commands;
 mod database;
+mod indexer;
 mod models;
+mod watcher;
 
 use database::{initialize_database, AppState};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -18,10 +20,21 @@ pub fn run() {
             let thumbnail_dir = app_data_dir.join("thumbnails");
             std::fs::create_dir_all(&thumbnail_dir)?;
             initialize_database(&database_path)?;
+            let media_watcher = Arc::new(Mutex::new(watcher::create_watcher(
+                app.handle().clone(),
+                database_path.clone(),
+            )?));
+            watcher::watch_existing_roots(&media_watcher, &database_path);
+            watcher::start_reconciliation_loop(
+                app.handle().clone(),
+                database_path.clone(),
+                media_watcher.clone(),
+            );
             app.manage(AppState {
                 database_path,
                 thumbnail_dir,
                 thumbnail_limiter: Arc::new(tokio::sync::Semaphore::new(2)),
+                media_watcher,
             });
             Ok(())
         })

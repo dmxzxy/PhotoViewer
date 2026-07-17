@@ -10,6 +10,35 @@ export interface Photo {
   modifiedAt: number;
   favorite: boolean;
   importedAt: number;
+  mediaType: "image" | "video";
+  version?: number;
+  contentUrl?: string;
+  thumbnailUrl?: string | null;
+}
+
+export interface CropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface PhotoEditOperations {
+  rotation: 0 | 90 | 180 | 270;
+  flipHorizontal: boolean;
+  flipVertical: boolean;
+  crop: CropRect | null;
+}
+
+export interface PhotoEdit {
+  id: number;
+  mediaId: number;
+  revision: number;
+  mediaVersion: number;
+  operations: PhotoEditOperations;
+  note: string | null;
+  createdBy: number;
+  createdAt: number;
 }
 
 export interface PhotoFilter {
@@ -17,6 +46,7 @@ export interface PhotoFilter {
   favoritesOnly: boolean;
   sortBy: PhotoSort;
   root: string | null;
+  mediaType: MediaTypeFilter;
 }
 
 export interface PhotoPage {
@@ -25,12 +55,16 @@ export interface PhotoPage {
 }
 
 export type PhotoSort = "newest" | "oldest" | "name" | "size";
+export type MediaTypeFilter = "all" | "image" | "video";
 
 export interface LibraryRoot {
+  id?: number;
   path: string;
   name: string;
-  addedAt: number;
+  addedAt?: number;
   photoCount: number;
+  online?: boolean;
+  lastScanAt?: number;
 }
 
 export interface LibraryStats {
@@ -47,3 +81,7 @@ export interface ScanSummary {
   skippedCount: number;
   root: string;
 }
+
+export type ScanProgress =
+  | { phase: "scanning"; discovered: number }
+  | { phase: "indexing"; processed: number; total: number };

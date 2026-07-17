@@ -28,3 +28,4 @@ walkdir = "2"
 imagesize = "0.14"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 tokio = { version = "1", features = ["sync"] }
+notify = "8"

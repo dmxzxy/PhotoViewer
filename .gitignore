@@ -25,6 +25,11 @@ thumbnails/
 coverage/
 playwright-report/
 test-results/
+.playwright-cli/
+
+# Rust server output and runtime data
+server/target/
+server/data/
 
 # Editor directories and files
 .vscode/*
