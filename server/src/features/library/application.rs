@@ -264,6 +264,7 @@ pub(crate) fn read_media(path: &Path) -> Option<DiscoveredMedia> {
             .ok()?
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs() as i64,
+            .as_micros()
+            .min(i64::MAX as u128) as i64,
     })
 }

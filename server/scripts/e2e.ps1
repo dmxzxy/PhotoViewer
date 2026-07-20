@@ -51,6 +51,10 @@ for ($attempt = 0; $attempt -lt 30; $attempt++) {
 Assert ($null -ne $health) "server health check"
 Assert ((Request GET "/api/v1/media").StatusCode -eq 401) "unauthenticated media access"
 Assert ((Request POST "/api/v1/auth/login" @{} @{ username = "admin"; password = "wrong-password" }).StatusCode -eq 401) "invalid password"
+for ($attempt = 0; $attempt -lt 5; $attempt++) {
+  Assert ((Request POST "/api/v1/auth/login" @{} @{ username = "rate-limit-probe"; password = "wrong-password" }).StatusCode -eq 401) "rate limit failure $attempt"
+}
+Assert ((Request POST "/api/v1/auth/login" @{} @{ username = "rate-limit-probe"; password = "wrong-password" }).StatusCode -eq 429) "login rate limit"
 
 $adminLogin = Json (Request POST "/api/v1/auth/login" @{} @{ username = "admin"; password = $AdminPassword })
 $admin = Bearer $adminLogin.token
@@ -62,10 +66,10 @@ $page = LoadPage $admin
 $image = $page.items | Where-Object mediaType -eq "image" | Select-Object -First 1
 $video = $page.items | Where-Object mediaType -eq "video" | Select-Object -First 1
 Assert ($page.total -eq 2 -and $null -ne $image -and $null -ne $video) "initial media list"
-Assert ($video.thumbnailUrl -match "/thumbnail$") "video thumbnail URL"
+Assert ($video.thumbnailUrl -match "/thumbnail\?v=") "versioned video thumbnail URL"
 
-$imageThumb = Request GET "$($image.thumbnailUrl)?access_token=$($adminLogin.token)"
-$videoThumb = Request GET "$($video.thumbnailUrl)?access_token=$($adminLogin.token)"
+$imageThumb = Request GET "$($image.thumbnailUrl)&access_token=$($adminLogin.token)"
+$videoThumb = Request GET "$($video.thumbnailUrl)&access_token=$($adminLogin.token)"
 Assert ($imageThumb.StatusCode -eq 200 -and ($imageThumb.Headers["Content-Type"] -join "") -match "image/jpeg") "image thumbnail"
 Assert ($videoThumb.StatusCode -eq 200 -and ($videoThumb.Headers["Content-Type"] -join "") -match "image/jpeg" -and $videoThumb.RawContentLength -gt 100) "video thumbnail"
 $range = Request GET $video.contentUrl @{ Authorization = "Bearer $($adminLogin.token)"; Range = "bytes=0-31" }
@@ -102,7 +106,7 @@ Assert $deleted "incremental delete"
 
 $editorAccount = Json (Request POST "/api/v1/users" $admin @{ username = "editor-e2e"; password = $EditorPassword; role = "editor" })
 $viewerAccount = Json (Request POST "/api/v1/users" $admin @{ username = "viewer-e2e"; password = $ViewerPassword; role = "viewer" })
-Assert ((Request POST "/api/v1/users" $admin @{ username = "viewer-e2e"; password = $ViewerPassword; role = "viewer" }).StatusCode -eq 409) "duplicate username"
+Assert ((Request POST "/api/v1/users" $admin @{ username = "VIEWER-E2E"; password = $ViewerPassword; role = "viewer" }).StatusCode -eq 409) "case-insensitive duplicate username"
 $roleDown = Json (Request PATCH "/api/v1/users/$($editorAccount.id)/role" $admin @{ role = "viewer" })
 $roleUp = Json (Request PATCH "/api/v1/users/$($editorAccount.id)/role" $admin @{ role = "editor" })
 Assert ($roleDown.role -eq "viewer" -and $roleUp.role -eq "editor") "role updates"

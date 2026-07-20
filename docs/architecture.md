@@ -6,12 +6,12 @@
 本地模式
 Tauri + React ──invoke──> Rust 文件系统 / SQLite
 
-团队模式
+服务端模式（家庭可信 / 多账号）
 Tauri + React ──HTTPS / SSE──> Axum 服务端 ──> PostgreSQL
                                       └────────> NAS（只读）
 ```
 
-本地模式适合单机个人库。团队模式中，服务端是元数据、权限、审计和 NAS 路径的唯一权威；客户端不得直连 PostgreSQL，也不得直接修改 NAS 文件。
+本地模式适合单机个人库。服务端模式中，服务端是元数据、权限、审计和 NAS 路径的唯一权威；默认可信家庭模式免登录，多人场景启用账号模式。客户端不得直连 PostgreSQL，也不得直接修改 NAS 文件。
 
 ## 客户端 FSD
 
@@ -26,7 +26,7 @@ Tauri + React ──HTTPS / SSE──> Axum 服务端 ──> PostgreSQL
 
 Zustand 只保存搜索、筛选、布局、选中项等 UI 状态；媒体、目录、统计、编辑记录和服务端账号由 TanStack Query 管理。服务端令牌只保存在内存 Zustand store，不写入 localStorage。
 
-网格使用二维行虚拟化和分页加载。团队视频卡片读取服务端 JPEG 缩略图，不创建大量 `<video>` 解码器；本地模式只为可见卡片按需解码。
+网格使用二维行虚拟化和分页加载。服务端视频卡片读取持久化 JPEG 缩略图，不创建大量 `<video>` 解码器；本地模式只为可见卡片按需解码。缩略图查询按路径、微秒修改时间、大小和版本失效，损坏结果会重建，加载失败会限次重试并回退。
 
 ## Rust 服务端的 FSD 适配
 
@@ -91,7 +91,7 @@ features/<feature>/
 - 无 Range 请求通过 Tokio `ReaderStream` 流式返回完整文件。
 - 单 Range 请求支持 `start-end`、`start-` 和 `-suffix`，每次最多读取 8 MiB；无效或多 Range 返回 `416`。
 - 图片缩略图由 Rust `image` 生成；视频缩略图由容器内 FFmpeg 生成。
-- 缩略图缓存键包含路径和修改时间，先写唯一临时 JPEG，再原子重命名发布。
+- 缩略图缓存键包含路径、微秒修改时间和文件大小，先校验缓存，再写唯一临时 JPEG 并原子重命名发布。
 - 服务端 CORS 只允许配置的 Tauri/Vite 来源，不使用通配符。
 
 ## 数据安全边界

@@ -3,6 +3,7 @@ use sqlx::{Postgres, Transaction};
 
 use crate::shared::time::unix_timestamp;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn append(
     transaction: &mut Transaction<'_, Postgres>,
     actor_id: &str,

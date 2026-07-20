@@ -61,9 +61,16 @@ async fn import_root_stream(
                 let _ = sender.send(ImportStreamEvent::Completed { summary });
             }
             Err(error) => {
-                let _ = sender.send(ImportStreamEvent::Error {
-                    message: error.to_string(),
-                });
+                let message = match &error {
+                    AppError::BadRequest(detail) => format!("导入路径无效：{detail}"),
+                    AppError::Forbidden => "没有导入目录的权限".to_owned(),
+                    AppError::Unauthorized => "需要重新登录".to_owned(),
+                    _ => {
+                        tracing::error!(%error, path = %task_path, "library import failed");
+                        "导入失败，请检查服务端日志和目录访问权限".to_owned()
+                    }
+                };
+                let _ = sender.send(ImportStreamEvent::Error { message });
             }
         }
     });

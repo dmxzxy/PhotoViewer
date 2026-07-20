@@ -12,6 +12,7 @@ export function LibrarySyncBridge() {
   const mode = useServerConnectionStore((state) => state.mode);
   const serverUrl = useServerConnectionStore((state) => state.serverUrl);
   const token = useAuthSessionStore((state) => state.token);
+  const authMode = useAuthSessionStore((state) => state.authMode);
   const clearSession = useAuthSessionStore((state) => state.clearSession);
 
   useEffect(() => {
@@ -31,14 +32,14 @@ export function LibrarySyncBridge() {
   }, [client, mode]);
 
   useEffect(() => {
-    if (mode !== "remote" || !token) return;
+    if (mode !== "remote" || (authMode !== "trusted" && !token)) return;
     const controller = new AbortController();
 
     async function connect() {
       while (!controller.signal.aborted) {
         try {
           const response = await fetch(`${serverUrl}/api/v1/events`, {
-            headers: { Authorization: `Bearer ${token}` },
+            headers: token ? { Authorization: `Bearer ${token}` } : undefined,
             signal: controller.signal,
           });
           if (response.status === 401) {
@@ -71,7 +72,7 @@ export function LibrarySyncBridge() {
     }
     void connect();
     return () => controller.abort();
-  }, [clearSession, client, mode, serverUrl, token]);
+  }, [authMode, clearSession, client, mode, serverUrl, token]);
 
   return null;
 }

@@ -18,6 +18,8 @@ pub enum AppError {
     Conflict,
     #[error("resource already exists")]
     AlreadyExists,
+    #[error("too many requests; try again later")]
+    TooManyRequests,
     #[error("invalid request: {0}")]
     BadRequest(String),
     #[error("database error: {0}")]
@@ -37,18 +39,51 @@ struct ErrorBody {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let (status, code) = match self {
-            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
-            Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
-            Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
-            Self::Conflict => (StatusCode::CONFLICT, "version_conflict"),
-            Self::AlreadyExists => (StatusCode::CONFLICT, "already_exists"),
-            Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
+        let (status, code, message) = match &self {
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "authentication required".to_owned(),
+            ),
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "permission denied".to_owned(),
+            ),
+            Self::NotFound => (
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "resource not found".to_owned(),
+            ),
+            Self::Conflict => (
+                StatusCode::CONFLICT,
+                "version_conflict",
+                "version conflict; refresh and retry".to_owned(),
+            ),
+            Self::AlreadyExists => (
+                StatusCode::CONFLICT,
+                "already_exists",
+                "resource already exists".to_owned(),
+            ),
+            Self::TooManyRequests => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many requests; try again later".to_owned(),
+            ),
+            Self::BadRequest(message) => (
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                format!("invalid request: {message}"),
+            ),
             Self::Database(_) | Self::Io(_) | Self::Internal(_) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+                tracing::error!(error = %self, "request failed with an internal error");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "internal server error".to_owned(),
+                )
             }
         };
-        let message = self.to_string();
         (status, Json(ErrorBody { code, message })).into_response()
     }
 }

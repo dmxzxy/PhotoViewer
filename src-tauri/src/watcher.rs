@@ -80,7 +80,7 @@ pub fn start_reconciliation_loop(
                     watch_root(&watcher, root);
                 }
             }
-            if cycle % 10 == 0 {
+            if cycle.is_multiple_of(10) {
                 let changed_count = roots
                     .iter()
                     .map(|root| reconcile_root(&database_path, root))
@@ -182,14 +182,27 @@ fn apply_events(database_path: &Path, events: HashMap<PathBuf, EventKind>) -> us
             ),
             IndexAction::Remove(path) => {
                 let path = path.to_string_lossy().to_string();
-                transaction.execute(
-                    r#"DELETE FROM photos
-                       WHERE path = ?1 OR (
-                         substr(path, 1, length(?1)) = ?1
-                         AND substr(path, length(?1) + 1, 1) IN ('\', '/')
-                       )"#,
-                    [&path],
-                )
+                (|| -> rusqlite::Result<usize> {
+                    let removed_photos = transaction.execute(
+                        r#"UPDATE photos SET deleted_at = ?1
+                           WHERE deleted_at IS NULL AND (
+                             path = ?2 OR (
+                               substr(path, 1, length(?2)) = ?2
+                               AND substr(path, length(?2) + 1, 1) IN ('\', '/')
+                             )
+                           )"#,
+                        params![now, &path],
+                    )?;
+                    let removed_exclusions = transaction.execute(
+                        r#"DELETE FROM excluded_media_paths
+                           WHERE path = ?1 OR (
+                             substr(path, 1, length(?1)) = ?1
+                             AND substr(path, length(?1) + 1, 1) IN ('\', '/')
+                           )"#,
+                        [&path],
+                    )?;
+                    Ok(removed_photos + removed_exclusions)
+                })()
             }
         };
         if let Ok(changed) = result {
@@ -241,7 +254,23 @@ fn reconcile_root(database_path: &Path, root: &Path) -> usize {
     };
     let root_text = root.to_string_lossy().to_string();
     let existing_paths = {
-        let Ok(mut statement) = connection.prepare("SELECT path FROM photos WHERE path LIKE ?")
+        let Ok(mut statement) =
+            connection.prepare("SELECT path FROM photos WHERE deleted_at IS NULL AND path LIKE ?")
+        else {
+            return 0;
+        };
+        let Ok(rows) =
+            statement.query_map([format!("{}%", root_text)], |row| row.get::<_, String>(0))
+        else {
+            return 0;
+        };
+        rows.filter_map(Result::ok)
+            .filter(|path| Path::new(path).starts_with(root))
+            .collect::<Vec<_>>()
+    };
+    let excluded_paths = {
+        let Ok(mut statement) =
+            connection.prepare("SELECT path FROM excluded_media_paths WHERE path LIKE ?")
         else {
             return 0;
         };
@@ -281,8 +310,18 @@ fn reconcile_root(database_path: &Path, root: &Path) -> usize {
     if skipped_count == 0 {
         for path in existing_paths {
             if !seen.contains(path.as_str()) {
+                if let Ok(changed) = transaction.execute(
+                    "UPDATE photos SET deleted_at = ?1 WHERE path = ?2 AND deleted_at IS NULL",
+                    params![now, &path],
+                ) {
+                    changed_count += changed;
+                }
+            }
+        }
+        for path in excluded_paths {
+            if !seen.contains(path.as_str()) {
                 if let Ok(changed) =
-                    transaction.execute("DELETE FROM photos WHERE path = ?", [&path])
+                    transaction.execute("DELETE FROM excluded_media_paths WHERE path = ?", [&path])
                 {
                     changed_count += changed;
                 }
@@ -335,9 +374,9 @@ mod tests {
         );
         assert_eq!(modified, 1);
         let connection = connect(&database_path).expect("open modified database");
-        let (size, favorite): (i64, bool) = connection
-            .query_row("SELECT size_bytes, favorite FROM photos", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+        let (original_id, size, favorite): (i64, i64, bool) = connection
+            .query_row("SELECT id, size_bytes, favorite FROM photos", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .expect("query modified media");
         assert_eq!(size, 5);
@@ -347,14 +386,80 @@ mod tests {
         std::fs::remove_file(&media_path).expect("remove media");
         let removed = apply_events(
             &database_path,
-            HashMap::from([(media_path, EventKind::Remove(RemoveKind::File))]),
+            HashMap::from([(media_path.clone(), EventKind::Remove(RemoveKind::File))]),
         );
         assert_eq!(removed, 1);
         let connection = connect(&database_path).expect("open final database");
         let count: i64 = connection
-            .query_row("SELECT COUNT(*) FROM photos", [], |row| row.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM photos WHERE deleted_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
             .expect("count media");
         assert_eq!(count, 0);
+        drop(connection);
+
+        std::fs::write(&media_path, [9_u8, 8, 7, 6]).expect("restore media");
+        let restored = apply_events(
+            &database_path,
+            HashMap::from([(media_path, EventKind::Create(CreateKind::File))]),
+        );
+        assert_eq!(restored, 1);
+        let connection = connect(&database_path).expect("open restored database");
+        let (restored_id, favorite): (i64, bool) = connection
+            .query_row(
+                "SELECT id, favorite FROM photos WHERE deleted_at IS NULL",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("query restored media");
+        assert_eq!(restored_id, original_id);
+        assert!(favorite);
+        drop(connection);
+
+        std::fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn reconciliation_respects_manual_exclusions_until_source_is_removed() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("photoviewer-exclusion-{unique}"));
+        std::fs::create_dir_all(&directory).expect("create test directory");
+        let database_path = directory.join("library.sqlite3");
+        let media_path = directory.join("excluded.jpg");
+        initialize_database(&database_path).expect("initialize database");
+        std::fs::write(&media_path, [1_u8, 2, 3]).expect("create media");
+
+        let connection = connect(&database_path).expect("open database");
+        connection
+            .execute(
+                "INSERT INTO excluded_media_paths(path, excluded_at) VALUES(?1, 1)",
+                [media_path.to_string_lossy().as_ref()],
+            )
+            .expect("exclude media");
+        drop(connection);
+
+        assert_eq!(reconcile_root(&database_path, &directory), 0);
+        let connection = connect(&database_path).expect("open reconciled database");
+        let photo_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM photos", [], |row| row.get(0))
+            .expect("count photos");
+        assert_eq!(photo_count, 0);
+        drop(connection);
+
+        std::fs::remove_file(&media_path).expect("remove source");
+        assert_eq!(reconcile_root(&database_path, &directory), 1);
+        let connection = connect(&database_path).expect("open cleaned database");
+        let exclusion_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM excluded_media_paths", [], |row| {
+                row.get(0)
+            })
+            .expect("count exclusions");
+        assert_eq!(exclusion_count, 0);
         drop(connection);
 
         std::fs::remove_dir_all(directory).expect("remove test directory");

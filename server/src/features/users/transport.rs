@@ -61,7 +61,7 @@ async fn list(
     user.require_admin()?;
     Ok(Json(
         sqlx::query_as::<_, UserView>(
-            "SELECT id, username, role, active, created_at, updated_at FROM users ORDER BY username",
+            "SELECT id, username, role, active, created_at, updated_at FROM users WHERE system = FALSE ORDER BY username",
         )
         .fetch_all(&state.pool)
         .await?,
@@ -74,9 +74,11 @@ async fn create(
     Json(input): Json<CreateUser>,
 ) -> Result<Json<UserView>, AppError> {
     user.require_admin()?;
-    if input.username.trim().len() < 3 || input.password.len() < 12 {
+    if !(3..=64).contains(&input.username.trim().len())
+        || !(12..=1_024).contains(&input.password.len())
+    {
         return Err(AppError::BadRequest(
-            "username must have 3 characters and password 12 characters".into(),
+            "username must have 3 to 64 characters and password 12 to 1024 characters".into(),
         ));
     }
     let role =
@@ -128,7 +130,7 @@ async fn update_role(
         Role::parse(&input.role).ok_or_else(|| AppError::BadRequest("invalid role".into()))?;
     let mut transaction = state.pool.begin().await?;
     let before = sqlx::query_as::<_, UserView>(
-        "SELECT id, username, role, active, created_at, updated_at FROM users WHERE id = $1 FOR UPDATE",
+        "SELECT id, username, role, active, created_at, updated_at FROM users WHERE id = $1 AND system = FALSE FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *transaction)
@@ -179,7 +181,7 @@ async fn update_active(
     let now = unix_timestamp();
     let mut transaction = state.pool.begin().await?;
     let before = sqlx::query_as::<_, UserView>(
-        "SELECT id, username, role, active, created_at, updated_at FROM users WHERE id = $1 FOR UPDATE",
+        "SELECT id, username, role, active, created_at, updated_at FROM users WHERE id = $1 AND system = FALSE FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *transaction)

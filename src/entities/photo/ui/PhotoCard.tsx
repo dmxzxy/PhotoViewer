@@ -9,7 +9,7 @@ import { formatDate } from "@/shared/lib/format";
 function VideoThumbnail({ photo, onError }: { photo: Photo; onError: () => void }) {
   const [ready, setReady] = useState(false);
 
-  useEffect(() => setReady(false), [photo.modifiedAt, photo.path]);
+  useEffect(() => setReady(false), [photo.modifiedAt, photo.path, photo.sizeBytes]);
 
   return (
     <div className="photo-card__video-frame">
@@ -42,6 +42,17 @@ function VideoThumbnail({ photo, onError }: { photo: Photo; onError: () => void 
   );
 }
 
+function withRetryVersion(source: string, attempt: number) {
+  if (attempt === 0) return source;
+  try {
+    const url = new URL(source);
+    url.searchParams.set("pvRetry", String(attempt));
+    return url.toString();
+  } catch {
+    return `${source}${source.includes("?") ? "&" : "?"}pvRetry=${attempt}`;
+  }
+}
+
 interface PhotoCardProps {
   photo: Photo;
   selected: boolean;
@@ -53,13 +64,52 @@ interface PhotoCardProps {
 
 export const PhotoCard = memo(function PhotoCard({ photo, selected, onSelect, onOpen, onFavorite, canFavorite }: PhotoCardProps) {
   const [failed, setFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [useContentFallback, setUseContentFallback] = useState(false);
+  const [useVideoFallback, setUseVideoFallback] = useState(false);
   const thumbnailQuery = usePhotoThumbnail(photo);
   const isVideo = photo.mediaType === "video";
-  const imageSource = thumbnailQuery.data
+  const contentSource = getMediaContentSrc(photo);
+  const thumbnailSource = thumbnailQuery.data
     ? getMediaThumbnailSrc(photo, thumbnailQuery.data)
     : !isVideo && thumbnailQuery.isError
-      ? getMediaContentSrc(photo)
+      ? contentSource
       : "";
+  const imageSource = useContentFallback ? contentSource : thumbnailSource;
+  const displayedImageSource = imageSource ? withRetryVersion(imageSource, loadAttempt) : "";
+
+  useEffect(() => {
+    setFailed(false);
+    setLoadAttempt(0);
+    setUseContentFallback(false);
+    setUseVideoFallback(false);
+  }, [
+    photo.id,
+    photo.path,
+    photo.modifiedAt,
+    photo.sizeBytes,
+    photo.version,
+    photo.thumbnailUrl,
+    thumbnailQuery.data,
+  ]);
+
+  function handleImageError() {
+    if (loadAttempt < 2) {
+      setLoadAttempt((attempt) => attempt + 1);
+      return;
+    }
+    if (isVideo) {
+      setUseVideoFallback(true);
+      setLoadAttempt(0);
+      return;
+    }
+    if (!useContentFallback && imageSource !== contentSource) {
+      setUseContentFallback(true);
+      setLoadAttempt(0);
+      return;
+    }
+    setFailed(true);
+  }
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
     if (event.key === "Enter") onOpen();
@@ -85,27 +135,26 @@ export const PhotoCard = memo(function PhotoCard({ photo, selected, onSelect, on
             <ImageOff size={24} />
             <span>无法预览</span>
           </div>
+        ) : isVideo && useVideoFallback ? (
+          <VideoThumbnail photo={photo} onError={() => setFailed(true)} />
         ) : isVideo && photo.thumbnailUrl && !imageSource ? (
-          <div className="photo-card__video-frame">
-            {thumbnailQuery.isError ? (
-              <div className="photo-card__video-placeholder">
-                <Film size={28} />
-                <span>{photo.extension.toUpperCase()}</span>
-              </div>
-            ) : (
+          thumbnailQuery.isError ? (
+            <VideoThumbnail photo={photo} onError={() => setFailed(true)} />
+          ) : (
+            <div className="photo-card__video-frame">
               <div className="photo-card__image-loading" aria-label="正在生成视频缩略图" />
-            )}
-          </div>
+            </div>
+          )
         ) : isVideo && !imageSource ? (
           <VideoThumbnail photo={photo} onError={() => setFailed(true)} />
         ) : imageSource ? (
           <img
             className="photo-card__image"
-            src={imageSource}
+            src={displayedImageSource}
             alt={photo.name}
             loading="lazy"
             decoding="async"
-            onError={() => setFailed(true)}
+            onError={handleImageError}
           />
         ) : (
           <div className="photo-card__image-loading" aria-label="正在生成缩略图" />

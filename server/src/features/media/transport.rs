@@ -2,6 +2,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::Cursor,
     path::{Path as FsPath, PathBuf},
+    time::Duration,
 };
 
 use axum::{
@@ -277,16 +278,19 @@ async fn thumbnail(
     let mut hasher = DefaultHasher::new();
     media.path.hash(&mut hasher);
     media.modified_at.hash(&mut hasher);
+    media.size_bytes.hash(&mut hasher);
     let cache_path = state
         .thumbnail_dir
         .join(format!("{:016x}.jpg", hasher.finish()));
-    if !cache_path.is_file() {
+    if !valid_cached_thumbnail(&cache_path).await {
+        let _ = tokio::fs::remove_file(&cache_path).await;
         let _permit = state
             .thumbnail_limiter
             .acquire()
             .await
             .map_err(|error| AppError::Internal(error.to_string()))?;
-        if !cache_path.is_file() {
+        if !valid_cached_thumbnail(&cache_path).await {
+            let _ = tokio::fs::remove_file(&cache_path).await;
             let source = media.path.clone();
             let target = cache_path.clone();
             let temporary =
@@ -305,11 +309,17 @@ async fn thumbnail(
                 return Err(error);
             }
             if let Err(error) = tokio::fs::rename(&temporary, &target).await {
-                if !target.is_file() {
+                if !valid_cached_thumbnail(&target).await {
                     let _ = tokio::fs::remove_file(&temporary).await;
                     return Err(error.into());
                 }
                 let _ = tokio::fs::remove_file(&temporary).await;
+            }
+            if !valid_cached_thumbnail(&target).await {
+                let _ = tokio::fs::remove_file(&target).await;
+                return Err(AppError::Internal(
+                    "thumbnail generator produced an invalid file".into(),
+                ));
             }
         }
     }
@@ -327,7 +337,38 @@ async fn thumbnail(
         .into_response())
 }
 
+async fn valid_cached_thumbnail(path: &FsPath) -> bool {
+    let Ok(metadata) = tokio::fs::metadata(path).await else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() < 256 {
+        return false;
+    }
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return false;
+    };
+    let mut signature = [0_u8; 3];
+    if file.read_exact(&mut signature).await.is_err() || signature != [0xff, 0xd8, 0xff] {
+        return false;
+    }
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        imagesize::size(path)
+            .map(|size| size.width > 0 && size.height > 0)
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 fn generate_image_thumbnail(source: &str, target: &PathBuf) -> Result<(), AppError> {
+    if let Ok(size) = imagesize::size(source) {
+        if size.width.saturating_mul(size.height) > 250_000_000 {
+            return Err(AppError::BadRequest(
+                "image is too large to generate a thumbnail safely".into(),
+            ));
+        }
+    }
     let image = ImageReader::open(source)
         .map_err(|error| AppError::Internal(error.to_string()))?
         .with_guessed_format()
@@ -371,32 +412,39 @@ async fn run_ffmpeg_thumbnail(
     seek_seconds: Option<&str>,
 ) -> Result<bool, AppError> {
     let mut command = Command::new(ffmpeg_path);
+    command.kill_on_drop(true);
     command.args(["-hide_banner", "-loglevel", "error"]);
     if let Some(seconds) = seek_seconds {
         command.args(["-ss", seconds]);
     }
-    let status = command
-        .arg("-i")
-        .arg(source)
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=640:640:force_original_aspect_ratio=decrease",
-            "-q:v",
-            "3",
-            "-y",
-        ])
-        .arg(target)
-        .status()
-        .await
-        .map_err(|error| AppError::Internal(format!("unable to start ffmpeg: {error}")))?;
+    let status = tokio::time::timeout(
+        Duration::from_secs(30),
+        command
+            .arg("-i")
+            .arg(source)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=640:640:force_original_aspect_ratio=decrease",
+                "-q:v",
+                "3",
+                "-y",
+            ])
+            .arg(target)
+            .status(),
+    )
+    .await
+    .map_err(|_| AppError::Internal("ffmpeg thumbnail generation timed out".into()))?
+    .map_err(|error| AppError::Internal(format!("unable to start ffmpeg: {error}")))?;
     Ok(status.success() && target.is_file())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_range;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{generate_image_thumbnail, parse_range, valid_cached_thumbnail};
 
     #[test]
     fn parses_open_closed_and_suffix_ranges() {
@@ -405,5 +453,30 @@ mod tests {
         assert_eq!(parse_range("-20", 100), Some((80, Some(99))));
         assert_eq!(parse_range("90-80", 100), None);
         assert_eq!(parse_range("-0", 100), None);
+    }
+
+    #[tokio::test]
+    async fn generated_thumbnail_is_valid_and_corrupt_cache_is_rejected() {
+        let directory = std::env::temp_dir().join(format!(
+            "photoviewer-server-thumbnail-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).expect("create thumbnail test directory");
+        let source = directory.join("source.jpg");
+        let target = directory.join("target.jpg");
+        image::RgbImage::from_pixel(64, 48, image::Rgb([80, 40, 20]))
+            .save(&source)
+            .expect("write source image");
+
+        generate_image_thumbnail(source.to_string_lossy().as_ref(), &target)
+            .expect("generate thumbnail");
+        assert!(valid_cached_thumbnail(&target).await);
+
+        std::fs::write(&target, vec![0_u8; 512]).expect("write corrupt cache");
+        assert!(!valid_cached_thumbnail(&target).await);
+        std::fs::remove_dir_all(directory).expect("remove thumbnail test directory");
     }
 }

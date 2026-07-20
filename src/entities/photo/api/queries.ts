@@ -31,9 +31,18 @@ const PHOTO_PAGE_SIZE = 240;
 
 export const photoKeys = {
   all: ["photos"] as const,
+  thumbnails: ["photo-thumbnail"] as const,
   lists: ["photos", "list"] as const,
   list: (source: string, filter: PhotoFilter) => ["photos", "list", source, filter] as const,
-  thumbnail: (source: string, photo: Photo) => ["photo-thumbnail", source, photo.id, photo.modifiedAt] as const,
+  thumbnail: (source: string, photo: Photo) => [
+    "photo-thumbnail",
+    source,
+    photo.id,
+    photo.modifiedAt,
+    photo.sizeBytes,
+    photo.version ?? 0,
+    photo.thumbnailUrl ?? "",
+  ] as const,
   stats: (source: string) => ["photos", "stats", source] as const,
   roots: (source: string) => ["photos", "roots", source] as const,
   edits: (source: string, photoId: number) => ["photos", "edits", source, photoId] as const,
@@ -43,13 +52,17 @@ function useDataSourceKey() {
   const mode = useServerConnectionStore((state) => state.mode);
   const serverUrl = useServerConnectionStore((state) => state.serverUrl);
   const userId = useAuthSessionStore((state) => state.user?.id);
-  return mode === "remote" ? `remote:${serverUrl}:user:${userId ?? "anonymous"}` : "local";
+  const sessionRevision = useAuthSessionStore((state) => state.sessionRevision);
+  return mode === "remote"
+    ? `remote:${serverUrl}:user:${userId ?? "anonymous"}:session:${sessionRevision}`
+    : "local";
 }
 
 function useDataSourceEnabled() {
   const mode = useServerConnectionStore((state) => state.mode);
   const token = useAuthSessionStore((state) => state.token);
-  return mode === "local" || Boolean(token);
+  const authMode = useAuthSessionStore((state) => state.authMode);
+  return mode === "local" || authMode === "trusted" || Boolean(token);
 }
 
 export function usePhotos(filter: PhotoFilter) {
@@ -75,7 +88,8 @@ export function usePhotoThumbnail(photo: Photo) {
     queryFn: () => getPhotoThumbnail(photo),
     staleTime: Number.POSITIVE_INFINITY,
     gcTime: 30 * 60 * 1000,
-    retry: 1,
+    retry: 3,
+    retryDelay: (attempt) => Math.min(250 * 2 ** attempt, 2_000),
     enabled: enabled && (photo.mediaType === "image" || source.startsWith("remote:")),
   });
 }

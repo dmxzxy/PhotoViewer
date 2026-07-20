@@ -46,6 +46,20 @@ export interface LoginResponse {
   user: import("@/features/server-connection/model/authSessionStore").ServerUser;
 }
 
+export interface ServerAuthConfig {
+  authMode: "trusted" | "accounts";
+  user: import("@/features/server-connection/model/authSessionStore").ServerUser | null;
+}
+
+export async function getServerAuthConfig(serverUrl?: string) {
+  const base = (serverUrl ?? getServerConnection().serverUrl).trim().replace(/\/+$/, "");
+  const response = await fetch(`${base}/api/v1/auth/config`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) throw new Error(`无法连接服务端（HTTP ${response.status}）`);
+  return response.json() as Promise<ServerAuthConfig>;
+}
+
 export function loginToServer(username: string, password: string) {
   return apiRequest<LoginResponse>("/api/v1/auth/login", {
     method: "POST",

@@ -162,9 +162,11 @@ export function removePhotoFromLibrary(photo: Photo) {
   return invokeCommand<void>("remove_from_library", { id: photo.id });
 }
 
-export function getTrashedPhotos() {
+export function getTrashedPhotos(offset = 0, limit = 100) {
   if (!remoteMode()) return Promise.resolve({ items: [], total: 0 } as PhotoPage);
-  return apiRequest<PhotoPage>("/api/v1/media?trashedOnly=true&offset=0&limit=200&sortBy=newest");
+  return apiRequest<PhotoPage>(
+    `/api/v1/media?trashedOnly=true&offset=${offset}&limit=${limit}&sortBy=newest`,
+  );
 }
 
 export function restorePhotoFromTrash(photo: Photo) {
@@ -204,5 +206,6 @@ export function getPhotoThumbnail(photo: Photo) {
   return invokeCommand<string>("get_thumbnail", {
     path: photo.path,
     modifiedAt: photo.modifiedAt,
+    sizeBytes: photo.sizeBytes,
   });
 }

@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { CircleCheck, CircleX, Database, Laptop, LoaderCircle, LogOut } from "lucide-react";
-import { useState } from "react";
+import { CircleCheck, CircleX, Database, Home, Laptop, LoaderCircle, LogOut } from "lucide-react";
+import { useEffect, useState } from "react";
 
 import { photoKeys } from "@/entities/photo/api/queries";
 import { useAuthSessionStore } from "@/features/server-connection/model/authSessionStore";
@@ -8,7 +8,7 @@ import {
   type DataSourceMode,
   useServerConnectionStore,
 } from "@/features/server-connection/model/serverConnectionStore";
-import { loginToServer, logoutFromServer } from "@/shared/api/http";
+import { getServerAuthConfig, loginToServer, logoutFromServer } from "@/shared/api/http";
 import { UserManagementPanel } from "@/features/server-connection/ui/UserManagementPanel";
 
 type ConnectionStatus = "idle" | "checking" | "online" | "offline";
@@ -24,31 +24,76 @@ export function DataSourcePanel() {
   const setServerUrl = useServerConnectionStore((state) => state.setServerUrl);
   const setUsername = useServerConnectionStore((state) => state.setUsername);
   const user = useAuthSessionStore((state) => state.user);
+  const authMode = useAuthSessionStore((state) => state.authMode);
   const setSession = useAuthSessionStore((state) => state.setSession);
-  const clearSession = useAuthSessionStore((state) => state.clearSession);
+  const setAccountMode = useAuthSessionStore((state) => state.setAccountMode);
+  const setTrustedSession = useAuthSessionStore((state) => state.setTrustedSession);
+  const resetAuth = useAuthSessionStore((state) => state.resetAuth);
   const [urlDraft, setUrlDraft] = useState(serverUrl);
   const [usernameDraft, setUsernameDraft] = useState(username);
   const [password, setPassword] = useState("");
   const [status, setStatus] = useState<ConnectionStatus>("idle");
   const [error, setError] = useState("");
 
+  useEffect(() => {
+    if (mode !== "remote" || authMode !== "unknown") return;
+    let cancelled = false;
+    setStatus("checking");
+    setError("");
+    void getServerAuthConfig(serverUrl)
+      .then((config) => {
+        if (cancelled) return;
+        if (config.authMode === "trusted" && config.user) {
+          setTrustedSession(config.user);
+          setStatus("online");
+          void client.invalidateQueries({ queryKey: photoKeys.all });
+        } else {
+          setAccountMode();
+          setStatus("idle");
+        }
+      })
+      .catch((reason) => {
+        if (cancelled) return;
+        setStatus("offline");
+        setError(reason instanceof Error ? reason.message : String(reason));
+      });
+    return () => { cancelled = true; };
+  }, [authMode, client, mode, serverUrl, setAccountMode, setTrustedSession]);
+
   async function switchMode(nextMode: DataSourceMode) {
     await client.cancelQueries({ queryKey: photoKeys.all });
+    await client.cancelQueries({ queryKey: photoKeys.thumbnails });
     setMode(nextMode);
     if (nextMode === "local") {
-      clearSession();
+      resetAuth();
       setStatus("idle");
+    } else {
+      resetAuth();
     }
     client.removeQueries({ queryKey: photoKeys.all });
+    client.removeQueries({ queryKey: photoKeys.thumbnails });
   }
 
-  async function login(event: React.FormEvent) {
+  async function connect(event: React.FormEvent) {
     event.preventDefault();
     setError("");
     setStatus("checking");
     setServerUrl(urlDraft);
     setUsername(usernameDraft);
     try {
+      const config = await getServerAuthConfig(urlDraft);
+      if (config.authMode === "trusted") {
+        if (!config.user) throw new Error("家庭模式未初始化服务端用户");
+        setTrustedSession(config.user);
+        setStatus("online");
+        await client.invalidateQueries({ queryKey: photoKeys.all });
+        return;
+      }
+      setAccountMode();
+      if (!password) {
+        setStatus("idle");
+        return;
+      }
       const session = await loginToServer(usernameDraft, password);
       setSession(session.token, session.expiresAt, session.user);
       setPassword("");
@@ -63,7 +108,8 @@ export function DataSourcePanel() {
   async function logout() {
     await logoutFromServer();
     setStatus("idle");
-    await client.removeQueries({ queryKey: photoKeys.all });
+    client.removeQueries({ queryKey: photoKeys.all });
+    client.removeQueries({ queryKey: photoKeys.thumbnails });
   }
 
   return (
@@ -80,25 +126,31 @@ export function DataSourcePanel() {
         <div className="session-summary">
           <div>
             <strong>{user.username}</strong>
-            <span>{ROLE_LABEL[user.role]}</span>
+            <span>{authMode === "trusted" ? "家庭可信模式" : ROLE_LABEL[user.role]}</span>
           </div>
-          <button type="button" aria-label="退出团队服务端" title="退出登录" onClick={() => void logout()}>
-            <LogOut size={13} />
-          </button>
-          <div className="connection-status is-online"><CircleCheck size={11} />已认证</div>
-          {user.role === "admin" && <UserManagementPanel />}
+          {authMode === "accounts" ? (
+            <button type="button" aria-label="退出团队服务端" title="退出登录" onClick={() => void logout()}>
+              <LogOut size={13} />
+            </button>
+          ) : <Home size={16} aria-hidden="true" />}
+          <div className="connection-status is-online"><CircleCheck size={11} />{authMode === "trusted" ? "局域网免登录" : "已认证"}</div>
+          {authMode === "accounts" && user.role === "admin" && <UserManagementPanel />}
         </div>
       ) : mode === "remote" ? (
-        <form className="data-source-panel__fields" onSubmit={login}>
+        <form className="data-source-panel__fields" onSubmit={connect}>
           <label htmlFor="server-url">服务地址</label>
           <input id="server-url" value={urlDraft} onChange={(event) => setUrlDraft(event.target.value)} />
-          <label htmlFor="server-username">用户名</label>
-          <input id="server-username" autoComplete="username" value={usernameDraft} onChange={(event) => setUsernameDraft(event.target.value)} />
-          <label htmlFor="server-password">密码</label>
-          <input id="server-password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} />
-          <button type="submit" className="data-source-login" disabled={status === "checking" || !password}>
+          {authMode === "accounts" && (
+            <>
+              <label htmlFor="server-username">用户名</label>
+              <input id="server-username" autoComplete="username" value={usernameDraft} onChange={(event) => setUsernameDraft(event.target.value)} />
+              <label htmlFor="server-password">密码</label>
+              <input id="server-password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} />
+            </>
+          )}
+          <button type="submit" className="data-source-login" disabled={status === "checking" || (authMode === "accounts" && !password)}>
             {status === "checking" && <LoaderCircle className="spin" size={11} />}
-            登录团队库
+            {authMode === "accounts" ? "登录团队库" : "连接服务端"}
           </button>
           {error && <p className="data-source-error" role="alert"><CircleX size={11} />{error}</p>}
         </form>

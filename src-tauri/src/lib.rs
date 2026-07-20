@@ -19,6 +19,7 @@ pub fn run() {
             let database_path = app_data_dir.join("photoviewer.sqlite3");
             let thumbnail_dir = app_data_dir.join("thumbnails");
             std::fs::create_dir_all(&thumbnail_dir)?;
+            cleanup_thumbnail_cache(&thumbnail_dir);
             initialize_database(&database_path)?;
             let media_watcher = Arc::new(Mutex::new(watcher::create_watcher(
                 app.handle().clone(),
@@ -33,7 +34,12 @@ pub fn run() {
             app.manage(AppState {
                 database_path,
                 thumbnail_dir,
-                thumbnail_limiter: Arc::new(tokio::sync::Semaphore::new(2)),
+                thumbnail_limiter: Arc::new(tokio::sync::Semaphore::new(
+                    std::thread::available_parallelism()
+                        .map(usize::from)
+                        .unwrap_or(2)
+                        .clamp(2, 4),
+                )),
                 media_watcher,
             });
             Ok(())
@@ -49,4 +55,32 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running PhotoViewer");
+}
+
+fn cleanup_thumbnail_cache(directory: &std::path::Path) {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let temporary = name.starts_with(".thumbnail-") || name.ends_with(".tmp");
+        let expired_jpeg = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("jpg"))
+            && entry
+                .metadata()
+                .ok()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > MAX_AGE);
+        if temporary || expired_jpeg {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }

@@ -3,7 +3,7 @@ use axum::{
     http::{header, request::Parts},
 };
 
-use crate::{shared::error::AppError, state::AppState};
+use crate::{config::AuthMode, shared::error::AppError, state::AppState};
 
 use super::{application, domain::AuthUser};
 
@@ -14,6 +14,12 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if state.auth_mode == AuthMode::Trusted {
+            return state
+                .trusted_user
+                .clone()
+                .ok_or_else(|| AppError::Internal("trusted user is not initialized".into()));
+        }
         let bearer = parts
             .headers
             .get(header::AUTHORIZATION)

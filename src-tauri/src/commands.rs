@@ -2,9 +2,9 @@ use std::{
     collections::HashSet,
     fs::File,
     hash::{DefaultHasher, Hash, Hasher},
-    io::BufWriter,
+    io::{Cursor, Read},
     path::{Path, PathBuf},
-    time::{Instant, SystemTime},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{params, params_from_iter, types::Value};
@@ -47,7 +47,7 @@ pub async fn list_photos(
     let database_path = state.database_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let connection = connect(&database_path).map_err(|error| error.to_string())?;
-        let mut conditions = String::from(" WHERE 1 = 1");
+        let mut conditions = String::from(" WHERE deleted_at IS NULL");
         let mut values: Vec<Value> = Vec::new();
 
         if let Some(search) = filter.search.as_deref().filter(|value| !value.trim().is_empty()) {
@@ -60,8 +60,12 @@ pub async fn list_photos(
             conditions.push_str(" AND favorite = 1");
         }
         if let Some(root) = filter.root.as_deref().filter(|value| !value.trim().is_empty()) {
-            conditions.push_str(" AND path LIKE ?");
-            values.push(Value::Text(format!("{}%", root)));
+            conditions.push_str(
+                " AND substr(path, 1, length(?)) = ? AND substr(path, length(?) + 1, 1) IN ('\\', '/')",
+            );
+            values.push(Value::Text(root.to_owned()));
+            values.push(Value::Text(root.to_owned()));
+            values.push(Value::Text(root.to_owned()));
         }
         if let Some(media_type) = filter.media_type.as_deref() {
             if matches!(media_type, "image" | "video") {
@@ -113,8 +117,11 @@ pub async fn list_library_roots(state: State<'_, AppState>) -> Result<Vec<Librar
             .query_map([], |row| {
                 let path: String = row.get(0)?;
                 let count: i64 = connection.query_row(
-                    "SELECT COUNT(*) FROM photos WHERE path LIKE ?",
-                    [format!("{}%", path)],
+                    r#"SELECT COUNT(*) FROM photos
+                       WHERE deleted_at IS NULL
+                         AND substr(path, 1, length(?1)) = ?1
+                         AND substr(path, length(?1) + 1, 1) IN ('\', '/')"#,
+                    [&path],
                     |count_row| count_row.get(0),
                 )?;
                 Ok(LibraryRoot {
@@ -140,7 +147,7 @@ pub async fn library_stats(state: State<'_, AppState>) -> Result<LibraryStats, S
         let connection = connect(&database_path).map_err(|error| error.to_string())?;
         connection
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0), COALESCE(SUM(favorite), 0), COUNT(DISTINCT directory), COALESCE(MAX(imported_at), 0) FROM photos",
+                "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0), COALESCE(SUM(favorite), 0), COUNT(DISTINCT directory), COALESCE(MAX(imported_at), 0) FROM photos WHERE deleted_at IS NULL",
                 [],
                 |row| {
                     Ok(LibraryStats {
@@ -213,7 +220,19 @@ pub async fn scan_directory(
         let mut connection = connect(&database_path).map_err(|error| error.to_string())?;
         let existing_paths: Vec<String> = {
             let mut statement = connection
-                .prepare("SELECT path FROM photos WHERE path LIKE ?")
+                .prepare("SELECT path FROM photos WHERE deleted_at IS NULL AND path LIKE ?")
+                .map_err(|error| error.to_string())?;
+            let paths = statement
+                .query_map([format!("{}%", root_text)], |row| row.get(0))
+                .map_err(|error| error.to_string())?
+                .filter_map(Result::ok)
+                .filter(|path: &String| Path::new(path).starts_with(&root))
+                .collect();
+            paths
+        };
+        let excluded_paths: Vec<String> = {
+            let mut statement = connection
+                .prepare("SELECT path FROM excluded_media_paths WHERE path LIKE ?")
                 .map_err(|error| error.to_string())?;
             let paths = statement
                 .query_map([format!("{}%", root_text)], |row| row.get(0))
@@ -237,7 +256,17 @@ pub async fn scan_directory(
             for path in existing_paths {
                 if !seen_paths.contains(path.as_str()) {
                     removed_count += transaction
-                        .execute("DELETE FROM photos WHERE path = ?", [&path])
+                        .execute(
+                            "UPDATE photos SET deleted_at = ?1 WHERE path = ?2 AND deleted_at IS NULL",
+                            params![now, &path],
+                        )
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            for path in excluded_paths {
+                if !seen_paths.contains(path.as_str()) {
+                    transaction
+                        .execute("DELETE FROM excluded_media_paths WHERE path = ?", [&path])
                         .map_err(|error| error.to_string())?;
                 }
             }
@@ -303,7 +332,7 @@ pub async fn set_favorite(
         let connection = connect(&database_path).map_err(|error| error.to_string())?;
         connection
             .execute(
-                "UPDATE photos SET favorite = ?1 WHERE id = ?2",
+                "UPDATE photos SET favorite = ?1 WHERE id = ?2 AND deleted_at IS NULL",
                 params![favorite, id],
             )
             .map_err(|error| error.to_string())?;
@@ -317,10 +346,24 @@ pub async fn set_favorite(
 pub async fn remove_from_library(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     let database_path = state.database_path.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let connection = connect(&database_path).map_err(|error| error.to_string())?;
-        connection
-            .execute("DELETE FROM photos WHERE id = ?", [id])
+        let mut connection = connect(&database_path).map_err(|error| error.to_string())?;
+        let transaction = connection.transaction().map_err(|error| error.to_string())?;
+        let path: String = transaction
+            .query_row("SELECT path FROM photos WHERE id = ?", [id], |row| row.get(0))
             .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "INSERT INTO excluded_media_paths(path, excluded_at) VALUES(?1, ?2) ON CONFLICT(path) DO UPDATE SET excluded_at = excluded.excluded_at",
+                params![path, unix_timestamp(SystemTime::now())],
+            )
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute(
+                "UPDATE photos SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+                params![unix_timestamp(SystemTime::now()), id],
+            )
+            .map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())?;
         Ok(())
     })
     .await
@@ -332,9 +375,17 @@ pub async fn get_thumbnail(
     state: State<'_, AppState>,
     path: String,
     modified_at: i64,
+    size_bytes: i64,
 ) -> Result<String, String> {
     let thumbnail_dir = state.thumbnail_dir.clone();
     let limiter = state.thumbnail_limiter.clone();
+    let thumbnail_path = thumbnail_cache_path(&thumbnail_dir, &path, modified_at, size_bytes);
+
+    // Cache hits are the common path and must never wait behind image decoding.
+    if valid_cached_thumbnail(&thumbnail_path) {
+        return Ok(thumbnail_path.to_string_lossy().to_string());
+    }
+
     let permit = limiter
         .acquire_owned()
         .await
@@ -342,17 +393,23 @@ pub async fn get_thumbnail(
 
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
-        let mut hasher = DefaultHasher::new();
-        path.hash(&mut hasher);
-        modified_at.hash(&mut hasher);
-        let thumbnail_path = thumbnail_dir.join(format!("{:016x}.jpg", hasher.finish()));
-        if thumbnail_path.is_file() {
+        // Another request may have generated the same thumbnail while this one waited.
+        if valid_cached_thumbnail(&thumbnail_path) {
             return Ok(thumbnail_path.to_string_lossy().to_string());
         }
+        let _ = std::fs::remove_file(&thumbnail_path);
 
         let source = PathBuf::from(&path);
         if !source.is_file() {
             return Err("原始照片不存在".to_string());
+        }
+        if let Ok(size) = imagesize::size(&source) {
+            if size.width == 0
+                || size.height == 0
+                || size.width.saturating_mul(size.height) > 250_000_000
+            {
+                return Err("图片尺寸过大或无效，无法安全生成缩略图".to_string());
+            }
         }
         let image = ImageReader::open(&source)
             .map_err(|error| error.to_string())?
@@ -361,27 +418,105 @@ pub async fn get_thumbnail(
             .decode()
             .map_err(|error| error.to_string())?;
         let thumbnail = image.thumbnail(640, 640).to_rgb8();
-        let temporary_path = thumbnail_path.with_extension("tmp");
-        {
-            let file = File::create(&temporary_path).map_err(|error| error.to_string())?;
-            let mut encoder = JpegEncoder::new_with_quality(BufWriter::new(file), 82);
-            encoder
-                .encode(
-                    thumbnail.as_raw(),
-                    thumbnail.width(),
-                    thumbnail.height(),
-                    ExtendedColorType::Rgb8,
-                )
-                .map_err(|error| error.to_string())?;
+        let mut output = Vec::new();
+        JpegEncoder::new_with_quality(Cursor::new(&mut output), 82)
+            .encode(
+                thumbnail.as_raw(),
+                thumbnail.width(),
+                thumbnail.height(),
+                ExtendedColorType::Rgb8,
+            )
+            .map_err(|error| error.to_string())?;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temporary_path =
+            thumbnail_path.with_file_name(format!(".thumbnail-{}-{nonce}.jpg", std::process::id()));
+        if let Err(error) = std::fs::write(&temporary_path, output) {
+            let _ = std::fs::remove_file(&temporary_path);
+            return Err(error.to_string());
+        }
+        if !valid_cached_thumbnail(&temporary_path) {
+            let _ = std::fs::remove_file(&temporary_path);
+            return Err("缩略图编码结果无效".to_string());
         }
         if let Err(error) = std::fs::rename(&temporary_path, &thumbnail_path) {
-            if !thumbnail_path.is_file() {
+            if !valid_cached_thumbnail(&thumbnail_path) {
+                let _ = std::fs::remove_file(&temporary_path);
                 return Err(error.to_string());
             }
             let _ = std::fs::remove_file(&temporary_path);
+        }
+        if !valid_cached_thumbnail(&thumbnail_path) {
+            let _ = std::fs::remove_file(&thumbnail_path);
+            return Err("缩略图缓存写入失败".to_string());
         }
         Ok(thumbnail_path.to_string_lossy().to_string())
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+fn thumbnail_cache_path(
+    thumbnail_dir: &Path,
+    path: &str,
+    modified_at: i64,
+    size_bytes: i64,
+) -> PathBuf {
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    modified_at.hash(&mut hasher);
+    size_bytes.hash(&mut hasher);
+    thumbnail_dir.join(format!("{:016x}.jpg", hasher.finish()))
+}
+
+fn valid_cached_thumbnail(path: &Path) -> bool {
+    let metadata_valid = path
+        .metadata()
+        .map(|metadata| metadata.is_file() && metadata.len() >= 256)
+        .unwrap_or(false);
+    if !metadata_valid {
+        return false;
+    }
+    let mut signature = [0_u8; 3];
+    if File::open(path)
+        .and_then(|mut file| file.read_exact(&mut signature))
+        .is_err()
+        || signature != [0xff, 0xd8, 0xff]
+    {
+        return false;
+    }
+    imagesize::size(path)
+        .map(|size| size.width > 0 && size.height > 0)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod thumbnail_tests {
+    use super::*;
+
+    #[test]
+    fn cache_key_tracks_file_size_and_corrupt_cache_is_rejected() {
+        let directory = std::env::temp_dir().join(format!(
+            "photoviewer-thumbnail-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).expect("create thumbnail test directory");
+        let first = thumbnail_cache_path(&directory, "sample.jpg", 100, 1_024);
+        let resized = thumbnail_cache_path(&directory, "sample.jpg", 100, 2_048);
+        assert_ne!(first, resized);
+
+        std::fs::write(&first, vec![0_u8; 512]).expect("write corrupt cache");
+        assert!(!valid_cached_thumbnail(&first));
+
+        let image = image::RgbImage::from_pixel(32, 32, image::Rgb([20, 40, 60]));
+        image.save(&first).expect("write valid jpeg cache");
+        assert!(valid_cached_thumbnail(&first));
+        std::fs::remove_dir_all(directory).expect("remove thumbnail test directory");
+    }
 }

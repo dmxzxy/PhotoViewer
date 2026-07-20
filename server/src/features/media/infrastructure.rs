@@ -57,9 +57,12 @@ fn apply_filters<'a>(query: &mut QueryBuilder<'a, Postgres>, filter: &'a MediaFi
         .as_deref()
         .filter(|value| !value.trim().is_empty())
     {
+        query.push(" AND left(path, length(").push_bind(root);
+        query.push(")) = ").push_bind(root);
         query
-            .push(" AND path LIKE ")
-            .push_bind(format!("{}%", root));
+            .push(" AND substring(path from length(")
+            .push_bind(root)
+            .push(") + 1 for 1) IN ('\\', '/')");
     }
     if let Some(media_type) = filter.media_type.as_deref() {
         if matches!(media_type, "image" | "video") {

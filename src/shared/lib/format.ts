@@ -8,13 +8,16 @@ export function formatBytes(bytes: number) {
 
 export function formatDate(timestamp: number) {
   if (!timestamp) return "—";
+  // New indexes retain microseconds so same-size files changed within one second
+  // still invalidate their thumbnails; older databases store Unix seconds.
+  const milliseconds = timestamp > 10_000_000_000 ? timestamp / 1_000 : timestamp * 1_000;
   return new Intl.DateTimeFormat("zh-CN", {
     year: "numeric",
     month: "short",
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
-  }).format(new Date(timestamp * 1000));
+  }).format(new Date(milliseconds));
 }
 
 export function getFileName(path: string) {

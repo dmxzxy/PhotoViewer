@@ -651,6 +651,29 @@ button:disabled {
   font-size: 9px;
 }
 
+.recycle-bin-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  color: var(--quiet);
+  font-size: 9px;
+}
+
+.recycle-bin-pagination button {
+  display: inline-flex;
+  min-height: 31px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 11px;
+  color: var(--text);
+  background: #2b2b30;
+  border: 1px solid #44444b;
+  border-radius: 7px;
+  font-size: 9px;
+}
+
 .recycle-bin-empty {
   display: flex;
   min-height: 150px;

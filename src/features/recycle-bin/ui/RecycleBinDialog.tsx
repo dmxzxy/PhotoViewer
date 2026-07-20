@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { LoaderCircle, RotateCcw, Trash2, X } from "lucide-react";
 import { useState } from "react";
 import { createPortal } from "react-dom";
@@ -10,24 +10,34 @@ import { useAuthSessionStore } from "@/features/server-connection/model/authSess
 import { useServerConnectionStore } from "@/features/server-connection/model/serverConnectionStore";
 import { formatDate } from "@/shared/lib/format";
 
-const TRASH_KEY = ["photos", "trash"] as const;
+const TRASH_PAGE_SIZE = 100;
 
 export function RecycleBinDialog() {
   const client = useQueryClient();
   const [open, setOpen] = useState(false);
   const mode = useServerConnectionStore((state) => state.mode);
+  const serverUrl = useServerConnectionStore((state) => state.serverUrl);
   const role = useAuthSessionStore((state) => state.user?.role);
+  const userId = useAuthSessionStore((state) => state.user?.id);
   const canUseTrash = mode === "remote" && (role === "admin" || role === "editor");
-  const trashQuery = useQuery({
-    queryKey: TRASH_KEY,
-    queryFn: getTrashedPhotos,
+  const trashKey = ["photos", "trash", serverUrl, userId ?? "anonymous"] as const;
+  const trashQuery = useInfiniteQuery({
+    queryKey: trashKey,
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => getTrashedPhotos(pageParam, TRASH_PAGE_SIZE),
+    getNextPageParam: (lastPage, pages) => {
+      const loaded = pages.reduce((count, page) => count + page.items.length, 0);
+      return loaded < lastPage.total ? loaded : undefined;
+    },
     enabled: open && canUseTrash,
   });
+  const trashedPhotos = trashQuery.data?.pages.flatMap((page) => page.items) ?? [];
+  const trashTotal = trashQuery.data?.pages[0]?.total ?? 0;
   const restoreMutation = useMutation({
     mutationFn: (photo: Photo) => restorePhotoFromTrash(photo),
     onSuccess: async () => {
       await Promise.all([
-        client.invalidateQueries({ queryKey: TRASH_KEY }),
+        client.invalidateQueries({ queryKey: trashKey }),
         client.invalidateQueries({ queryKey: photoKeys.all }),
       ]);
     },
@@ -56,9 +66,10 @@ export function RecycleBinDialog() {
               <div className="recycle-bin-empty"><LoaderCircle className="spin" size={18} />正在读取回收站…</div>
             ) : trashQuery.isError ? (
               <div className="recycle-bin-error" role="alert">{trashQuery.error.message}</div>
-            ) : trashQuery.data?.items.length ? (
-              <div className="recycle-bin-list">
-                {trashQuery.data.items.map((photo) => (
+            ) : trashedPhotos.length ? (
+              <>
+                <div className="recycle-bin-list">
+                {trashedPhotos.map((photo) => (
                   <article key={photo.id}>
                     <div><strong>{photo.name}</strong><span title={photo.path}>{photo.directory} · {formatDate(photo.modifiedAt)}</span></div>
                     <button
@@ -68,7 +79,21 @@ export function RecycleBinDialog() {
                     ><RotateCcw size={14} />恢复</button>
                   </article>
                 ))}
-              </div>
+                </div>
+                <footer className="recycle-bin-pagination">
+                  <span>已显示 {trashedPhotos.length} / {trashTotal}</span>
+                  {trashQuery.hasNextPage && (
+                    <button
+                      type="button"
+                      disabled={trashQuery.isFetchingNextPage}
+                      onClick={() => void trashQuery.fetchNextPage()}
+                    >
+                      {trashQuery.isFetchingNextPage ? <LoaderCircle className="spin" size={13} /> : null}
+                      加载更多
+                    </button>
+                  )}
+                </footer>
+              </>
             ) : (
               <div className="recycle-bin-empty"><Trash2 size={24} />回收站为空</div>
             )}

@@ -11,6 +11,54 @@ use crate::shared::{error::AppError, time::unix_timestamp};
 
 use super::domain::{AuthUser, LoginResponse, Role, UserRecord};
 
+const TRUSTED_USERNAME: &str = "__photoviewer_home__";
+
+pub async fn ensure_trusted_user(pool: &PgPool) -> Result<AuthUser, AppError> {
+    let existing: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE username = $1")
+        .bind(TRUSTED_USERNAME)
+        .fetch_optional(pool)
+        .await?;
+    let id = if let Some(id) = existing {
+        sqlx::query(
+            "UPDATE users SET role = 'admin', active = TRUE, system = TRUE, updated_at = $1 WHERE id = $2",
+        )
+        .bind(unix_timestamp())
+        .bind(id)
+        .execute(pool)
+        .await?;
+        id
+    } else {
+        let password = generate_token();
+        let hash = tokio::task::spawn_blocking(move || hash_password(&password))
+            .await
+            .map_err(|error| AppError::Internal(error.to_string()))??;
+        let now = unix_timestamp();
+        sqlx::query_scalar(
+            r#"INSERT INTO users(username, password_hash, role, active, system, created_at, updated_at)
+               VALUES($1,$2,'admin',TRUE,TRUE,$3,$3) RETURNING id"#,
+        )
+        .bind(TRUSTED_USERNAME)
+        .bind(hash)
+        .bind(now)
+        .fetch_one(pool)
+        .await?
+    };
+    Ok(AuthUser {
+        id,
+        username: "家庭用户".into(),
+        role: Role::Admin,
+    })
+}
+
+pub async fn cleanup_sessions(pool: &PgPool) -> Result<u64, AppError> {
+    let result =
+        sqlx::query("DELETE FROM sessions WHERE expires_at <= $1 OR revoked_at IS NOT NULL")
+            .bind(unix_timestamp())
+            .execute(pool)
+            .await?;
+    Ok(result.rows_affected())
+}
+
 pub async fn ensure_bootstrap_admin(
     pool: &PgPool,
     username: &str,
@@ -21,10 +69,18 @@ pub async fn ensure_bootstrap_admin(
             "PHOTOVIEWER_ADMIN_PASSWORD must contain at least 12 characters".into(),
         ));
     }
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users)")
+    let username = username.trim();
+    if !(3..=64).contains(&username.len()) {
+        return Err(AppError::BadRequest(
+            "PHOTOVIEWER_ADMIN_USERNAME must contain 3 to 64 characters".into(),
+        ));
+    }
+    let has_active_admin: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE system = FALSE AND active = TRUE AND role = 'admin')",
+    )
         .fetch_one(pool)
         .await?;
-    if exists {
+    if has_active_admin {
         return Ok(());
     }
     let password = password.to_owned();
@@ -32,14 +88,35 @@ pub async fn ensure_bootstrap_admin(
         .await
         .map_err(|error| AppError::Internal(error.to_string()))??;
     let now = unix_timestamp();
-    sqlx::query(
-        "INSERT INTO users(username, password_hash, role, created_at, updated_at) VALUES($1,$2,'admin',$3,$3)",
-    )
-    .bind(username.trim())
-    .bind(hash)
-    .bind(now)
-    .execute(pool)
-    .await?;
+    let existing: Option<(i64, bool)> =
+        sqlx::query_as("SELECT id, system FROM users WHERE lower(username) = lower($1)")
+            .bind(username)
+            .fetch_optional(pool)
+            .await?;
+    if let Some((id, system)) = existing {
+        if system {
+            return Err(AppError::BadRequest(
+                "PHOTOVIEWER_ADMIN_USERNAME is reserved".into(),
+            ));
+        }
+        sqlx::query(
+            "UPDATE users SET password_hash = $1, role = 'admin', active = TRUE, updated_at = $2 WHERE id = $3",
+        )
+        .bind(hash)
+        .bind(now)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO users(username, password_hash, role, created_at, updated_at) VALUES($1,$2,'admin',$3,$3)",
+        )
+        .bind(username)
+        .bind(hash)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
     Ok(())
 }
 
@@ -95,19 +172,28 @@ pub async fn login(
 
 pub async fn authenticate(pool: &PgPool, token: &str) -> Result<AuthUser, AppError> {
     let now = unix_timestamp();
+    let token_hash = hash_token(token);
     let row = sqlx::query_as::<_, (i64, String, String)>(
         r#"SELECT u.id, u.username, u.role
            FROM sessions s JOIN users u ON u.id = s.user_id
            WHERE s.token_hash = $1 AND s.revoked_at IS NULL
              AND s.expires_at > $2 AND u.active = TRUE"#,
     )
-    .bind(hash_token(token))
+    .bind(&token_hash)
     .bind(now)
     .fetch_optional(pool)
     .await?
     .ok_or(AppError::Unauthorized)?;
     let role =
         Role::parse(&row.2).ok_or_else(|| AppError::Internal("invalid stored role".into()))?;
+    sqlx::query(
+        "UPDATE sessions SET last_seen_at = $1 WHERE token_hash = $2 AND last_seen_at < $3",
+    )
+    .bind(now)
+    .bind(token_hash)
+    .bind(now - 300)
+    .execute(pool)
+    .await?;
     Ok(AuthUser {
         id: row.0,
         username: row.1,

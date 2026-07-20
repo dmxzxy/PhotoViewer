@@ -79,8 +79,12 @@ impl From<Media> for MediaDto {
             imported_at: media.indexed_at,
             version: media.version,
             content_url: format!("/api/v1/media/{id}/content"),
-            thumbnail_url: matches!(media.media_type.as_str(), "image" | "video")
-                .then(|| format!("/api/v1/media/{id}/thumbnail")),
+            thumbnail_url: matches!(media.media_type.as_str(), "image" | "video").then(|| {
+                format!(
+                    "/api/v1/media/{id}/thumbnail?v={}-{}",
+                    media.modified_at, media.size_bytes
+                )
+            }),
         }
     }
 }

@@ -1,6 +1,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use notify::RecommendedWatcher;
@@ -16,7 +17,9 @@ pub struct AppState {
 
 pub fn connect(path: &Path) -> Result<Connection> {
     let connection = Connection::open(path)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
+    connection.pragma_update(None, "synchronous", "NORMAL")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
     Ok(connection)
 }
@@ -43,13 +46,21 @@ pub fn initialize_database(path: &Path) -> Result<()> {
             modified_at INTEGER NOT NULL,
             favorite INTEGER NOT NULL DEFAULT 0,
             imported_at INTEGER NOT NULL,
-            media_type TEXT NOT NULL DEFAULT 'image'
+            media_type TEXT NOT NULL DEFAULT 'image',
+            deleted_at INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS excluded_media_paths (
+            path TEXT PRIMARY KEY NOT NULL,
+            excluded_at INTEGER NOT NULL
         );
 
         CREATE INDEX IF NOT EXISTS idx_photos_name ON photos(name);
         CREATE INDEX IF NOT EXISTS idx_photos_directory ON photos(directory);
         CREATE INDEX IF NOT EXISTS idx_photos_modified ON photos(modified_at DESC);
         CREATE INDEX IF NOT EXISTS idx_photos_favorite ON photos(favorite);
+        CREATE INDEX IF NOT EXISTS idx_excluded_media_paths_time
+            ON excluded_media_paths(excluded_at);
         "#,
     )?;
     let has_media_type: bool = connection.query_row(
@@ -63,8 +74,20 @@ pub fn initialize_database(path: &Path) -> Result<()> {
             [],
         )?;
     }
+    let has_deleted_at: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'deleted_at')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_deleted_at {
+        connection.execute("ALTER TABLE photos ADD COLUMN deleted_at INTEGER", [])?;
+    }
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_photos_media_type ON photos(media_type)",
+        [],
+    )?;
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_photos_active_modified ON photos(modified_at DESC) WHERE deleted_at IS NULL",
         [],
     )?;
     Ok(())
@@ -116,6 +139,22 @@ mod tests {
             )
             .expect("query migrated schema");
         assert!(has_media_type);
+        let has_deleted_at: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('photos') WHERE name = 'deleted_at')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query soft-delete schema");
+        let has_exclusions: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'excluded_media_paths')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query exclusion schema");
+        assert!(has_deleted_at);
+        assert!(has_exclusions);
         drop(connection);
 
         let _ = std::fs::remove_file(&path);
